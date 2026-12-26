@@ -182,6 +182,14 @@ pub fn roots() -> Vec<PathBuf> {
     v
 }
 
+/// The folder with your own files.
+fn home() -> Option<PathBuf> {
+    if cfg!(feature = "demo") {
+        return None;
+    }
+    std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_dir())
+}
+
 /// Is it a drive you can pull out? USB disks count as fixed drives, but a watched one
 /// could not be ejected safely, so those are only looked through now and then.
 fn pluggable(root: &Path) -> bool {
@@ -248,11 +256,12 @@ impl Index {
         self.entries.iter().filter(|e| !e.is_dir && want(self.lname(e))).map(|e| self.path(e)).collect()
     }
 
-    /// Walks the roots. Runs at background priority, so it never competes with what you are doing.
+    /// Walks the roots.
     pub fn build(roots: &[PathBuf]) -> Index {
         let mut ix = Index::default();
         for root in roots {
-            let mut stack: Vec<(PathBuf, u8)> = vec![(root.clone(), 0)];
+            let top = root.components().count().saturating_sub(2).min(200) as u8; // 0 for a whole drive
+            let mut stack: Vec<(PathBuf, u8)> = vec![(root.clone(), top)];
             while let Some((dir, depth)) = stack.pop() {
                 if ix.entries.len() >= MAX_ENTRIES {
                     break;
@@ -563,9 +572,6 @@ fn cache_file() -> PathBuf {
 pub fn start(shared: Arc<Shared>, live: bool) {
     let s = shared.clone();
     std::thread::spawn(move || {
-        unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-        }
         if let Some(ix) = Index::load(&cache_file()) {
             s.swap(ix);
             if let Ok(m) = std::fs::metadata(cache_file()).and_then(|m| m.modified()) {
@@ -580,6 +586,12 @@ pub fn start(shared: Arc<Shared>, live: bool) {
         let watched: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
         let fresh = s.count.load(Ordering::Relaxed) > 0;
         let mut next = Instant::now() + if fresh { Duration::from_secs(20) } else { Duration::from_secs(0) };
+        // Walks run at background priority, so they never compete with what you are doing. Only
+        // the very first one, with someone waiting to search, goes faster.
+        let mut first = !fresh;
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), if first { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_MODE_BACKGROUND_BEGIN });
+        }
         let mut turn = 0u32;
         loop {
             if turn % 10 == 0 {
@@ -608,9 +620,24 @@ pub fn start(shared: Arc<Shared>, live: bool) {
                     Ok(d) => (d.added.iter().map(|a| a.0.clone()).collect(), d.removed.clone()),
                     Err(_) => Default::default(),
                 };
+                if first {
+                    // Whole drives can take minutes. Your own files come first and can be found at once.
+                    if let Some(home) = home() {
+                        let ix = Index::build(&[home]);
+                        let _ = ix.save(&cache_file());
+                        s.swap(ix);
+                        s.text.touch();
+                    }
+                }
                 let ix = Index::build(&roots);
                 let _ = ix.save(&cache_file());
                 s.swap(ix);
+                if first {
+                    first = false;
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                    }
+                }
                 if let Ok(mut d) = s.delta.lock() {
                     d.added.retain(|a| !added.contains(&a.0));
                     d.removed.retain(|r| !removed.contains(r));
