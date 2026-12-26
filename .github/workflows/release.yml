@@ -1,0 +1,30 @@
+# Publishing a release builds driftbar.exe from its tag and attaches it.
+name: Release
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+      - run: cargo test --locked
+      - name: Build
+        shell: powershell
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=crates"
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target\release\driftbar.exe .
+          (Get-FileHash driftbar.exe -Algorithm SHA256).Hash.ToLower() + '  driftbar.exe' | Out-File driftbar.exe.sha256 -Encoding ascii
+      - shell: powershell
+        run: gh release upload $env:TAG driftbar.exe driftbar.exe.sha256 --clobber
