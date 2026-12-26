@@ -183,7 +183,7 @@ pub fn roots() -> Vec<PathBuf> {
 }
 
 /// The folder with your own files.
-fn home() -> Option<PathBuf> {
+pub fn home() -> Option<PathBuf> {
     if cfg!(feature = "demo") {
         return None;
     }

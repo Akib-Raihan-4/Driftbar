@@ -11,7 +11,7 @@
 //! are read again. Files that OneDrive keeps online only are left alone, since
 //! reading one would download it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
@@ -400,7 +400,6 @@ pub fn read_files() -> i32 {
                 f(2);
             }
         }
-        let _ = SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     std::thread::spawn(|| loop {
@@ -425,7 +424,36 @@ pub fn read_files() -> i32 {
     let mut fresh = 0usize;
     let mut total = 0usize;
     let mut last_save = Instant::now();
-    for path in crate::index::Index::build(&crate::index::roots()).files(readable) {
+    // Whole drives can take many minutes. The first time, your own documents are read before
+    // anything else, and a little faster than the rest.
+    let mut done: HashSet<String> = HashSet::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut early = 0usize;
+    if had == 0 {
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        if let Some(home) = crate::index::home() {
+            paths = crate::index::Index::build(&[home]).files(readable);
+            early = paths.len();
+            done = paths.iter().map(|p| p.to_lowercase()).collect();
+        }
+    }
+    let mut at = 0usize;
+    loop {
+        if at == early {
+            if !recs.is_empty() {
+                let _ = write_all(&recs);
+                last_save = Instant::now();
+            }
+            unsafe {
+                let _ = SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
+            }
+            let rest = crate::index::Index::build(&crate::index::roots()).files(readable);
+            paths.extend(rest.into_iter().filter(|p| done.is_empty() || !done.contains(&p.to_lowercase())));
+        }
+        let Some(path) = paths.get(at).cloned() else { break };
+        at += 1;
         if private(&path) {
             continue;
         }
@@ -817,6 +845,7 @@ fn run_helper(s: &Shared) {
     for _ in 0..10 {
         let child = std::process::Command::new(&exe).arg("--read-files").creation_flags(0x0800_0000).spawn();
         let Ok(mut child) = child else { return };
+        let mut seen = saved().pop();
         let ok = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st.success(),
@@ -829,8 +858,10 @@ fn run_helper(s: &Shared) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(300));
-            if saved().len() > 1 {
+            let newest = saved().pop();
+            if newest != seen {
                 load(s); // part of a long first run
+                seen = newest;
             }
         };
         if ok {
