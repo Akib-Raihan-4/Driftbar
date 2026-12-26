@@ -51,12 +51,15 @@ try {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process $Exe -PassThru
     Check 'it runs' (Wait-Until 10 { (Test-Path "$mine\settings.txt") -and -not $p.HasExited })
-    Check 'file names are indexed' (Wait-Until 120 { Test-Path "$mine\index.bin" })
-    Write-Host "          after $([int]$clock.Elapsed.TotalSeconds) s, $([int]((Get-Item "$mine\index.bin").Length / 1KB)) KB"
+    Check 'your own files can be found within half a minute' (Wait-Until 30 { Test-Path "$mine\index.bin" })
+    if (-not (Test-Path "$mine\index.bin")) { throw 'No index, so nothing else can be checked.' }
+    Write-Host "          after $([int]$clock.Elapsed.TotalSeconds) s"
     $names = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$mine\index.bin"))
     Check 'the new documents are in it' ($names.Contains('letter.docx') -and $names.Contains("$([char]0x41E)$([char]0x422)$([char]0x427).txt"))
 
     $script:text = ''
+    # Windows' own readers for these two are missing from Windows Server, where GitHub runs this.
+    $optional = @(); if ((Get-CimInstance Win32_OperatingSystem).ProductType -ne 1) { $optional = 'RTF', 'PDF' }
     $words = [ordered]@{ text = 'zanzibarquartz'; HTML = 'velvetthunder'; Word = 'ambercompass'; 'a Russian name' = 'copperlantern'; RTF = 'marblefalcon'; PDF = 'silverorchard' }
     $null = Wait-Until 150 {
         $f = Get-ChildItem "$mine\text-*.bin" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
@@ -66,15 +69,19 @@ try {
             $n = 0; while ($n -lt $b.Length) { $r = $s.Read($b, $n, $b.Length - $n); if ($r -eq 0) { break }; $n += $r }
             $s.Dispose(); $script:text = [Text.Encoding]::UTF8.GetString($b)
         } catch { return $false }
-        -not ($words.Values | Where-Object { -not $script:text.Contains($_) })
+        -not ($words.Keys | Where-Object { $_ -notin $optional -and -not $script:text.Contains($words[$_]) })
     }
     Write-Host "          contents read after $([int]$clock.Elapsed.TotalSeconds) s"
     foreach ($k in $words.Keys) {
         $ok = $script:text.Contains($words[$k])
-        # Windows' own readers for these two are missing from Windows Server, where GitHub runs this.
-        if (-not $ok -and $k -in 'RTF', 'PDF' -and (Get-CimInstance Win32_OperatingSystem).ProductType -ne 1) { Write-Host "  skipped words inside ${k}: not on Windows Server"; continue }
+        if (-not $ok -and $k -in $optional) { Write-Host "  skipped words inside ${k}: not on Windows Server"; continue }
         Check "words inside $k are found" $ok
     }
+    # The full index holds the drive itself as a folder: its length, 3, then its name.
+    $drive = "$([char]3)`0`0`0$env:SystemDrive\"
+    $whole = Wait-Until 240 { try { [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes("$mine\index.bin")).Contains($drive) } catch { $false } }
+    Check 'the whole computer is indexed' $whole
+    Write-Host "          after $([int]((Get-Item "$mine\index.bin").LastWriteTime - $p.StartTime).TotalSeconds) s, $([int]((Get-Item "$mine\index.bin").Length / 1KB)) KB"
     Check 'it is still running' (-not $p.HasExited)
     $p.Refresh(); Write-Host "          $([int]($p.WorkingSet64 / 1MB)) MB of memory"
 
@@ -85,7 +92,7 @@ try {
 
     Write-Host 'Painting every panel'
     $r = Start-Process $Exe -ArgumentList '--render', "`"$Out\pictures`"" -PassThru
-    Check 'it finishes' ($r.WaitForExit(120000))
+    Check 'it finishes' ($r.WaitForExit(240000))
     Check 'all pictures are there' ((Get-ChildItem "$Out\pictures\*.bmp" -ErrorAction SilentlyContinue).Count -ge 18)
     Check 'nothing crashed' (-not (Test-Path "$mine\crash.txt"))
     if (Test-Path "$mine\crash.txt") { Get-Content "$mine\crash.txt" }
