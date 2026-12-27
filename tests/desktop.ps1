@@ -13,7 +13,7 @@ if (Get-Process driftbar -ErrorAction SilentlyContinue) { throw 'Driftbar is run
 
 $failed = 0
 function Check([string] $what, [bool] $ok) {
-    if ($ok) { Write-Host "  ok      $what" } else { Write-Host "  FAILED  $what"; $script:failed++ }
+    if ($ok) { Write-Host "  ok      $what" } else { Write-Host "  FAILED  $what   (in front: $([Win]::Class([Win]::GetForegroundWindow())))"; $script:failed++ }
 }
 
 Add-Type @'
@@ -90,7 +90,7 @@ class Game : Form {
 $real = $env:LOCALAPPDATA
 $env:LOCALAPPDATA = "$Out\data"
 $env:DRIFTBAR_TEST = 1 # a copy being tried must not register to start with Windows
-$p = $null; $g = $null
+$p = $null; $g = $null; $behind = $null
 try {
     if ($SignIn) {
         Write-Host 'Starting with Windows'
@@ -138,6 +138,9 @@ try {
     }
 
     $bar = [Win]::ByClass('DriftbarBar')
+    # A console behind the games: Windows hands it the keyboard, and it is the hardest to get it back from.
+    $behind = Start-Process conhost.exe 'cmd.exe /k title Behind the game' -PassThru
+    Start-Sleep 1
     foreach ($kind in 'stays', 'quick', 'slow', 'stubborn') {
         Write-Host "A game that is '$kind'"
         $g = Start-Process $game $kind -PassThru
@@ -191,10 +194,20 @@ try {
     Start-Sleep 1
     Check 'the taskbar is back' ([Win]::Visible('Shell_TrayWnd'))
     if ($SignIn) { Check 'and set as it was' (-not [Win]::AutoHide()) }
+    $back = 0
+    foreach ($ms in 300, 450, 600, 750, 900, 1050) {
+        $p = Start-Process $Exe -PassThru
+        Start-Sleep -Milliseconds $ms
+        & $Exe --quit; $null = $p.WaitForExit(10000)
+        Start-Sleep -Milliseconds 700
+        if ([Win]::Visible('Shell_TrayWnd')) { $back++ }
+    }
+    Check "and after quitting early, each time ($back of 6)" ($back -eq 6)
     Check 'nothing crashed' (-not (Test-Path "$Out\data\Driftbar\crash.txt"))
     if (Test-Path "$Out\data\Driftbar\crash.txt") { Get-Content "$Out\data\Driftbar\crash.txt" }
 } finally {
     if ($g -and -not $g.HasExited) { $g.Kill() }
+    if ($behind -and -not $behind.HasExited) { $behind.Kill() }
     if ($p -and -not $p.HasExited) { & $Exe --quit; if (-not $p.WaitForExit(10000)) { $p.Kill() } }
     $env:LOCALAPPDATA = $real; $env:DRIFTBAR_TEST = $null
 }
