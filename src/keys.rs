@@ -160,6 +160,13 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     }
 }
 
+/// Presses a key that does nothing anywhere.
+pub fn tap_unused() {
+    unsafe {
+        SendInput(&[key_input(MASK, false), key_input(MASK, true)], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// Is this press of the Windows key a new one, or the key repeating while it is held? The key-up
 /// can get lost (Win+L locks the screen before it comes), so an old press must not count forever.
 fn new_press(was_down: bool, held: bool, since_last: u32) -> bool {

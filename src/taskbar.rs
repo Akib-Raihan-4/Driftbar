@@ -105,11 +105,11 @@ pub fn hide_from_the_start() {
     AWAY.store(true, Ordering::Relaxed);
     std::thread::spawn(|| {
         let since = std::time::Instant::now();
-        trays().into_iter().for_each(hide_if_shown);
         while since.elapsed().as_secs() < 40 {
-            if AWAY.load(Ordering::Relaxed) {
-                for h in trays() {
-                    hide_if_shown(h);
+            {
+                let _turn = TURN.lock(); // not while it is being put back
+                if AWAY.load(Ordering::Relaxed) {
+                    trays().into_iter().for_each(hide_if_shown);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -150,6 +150,17 @@ pub fn restore(force: bool) {
     }
     if let Some(&main) = t.first() {
         set_autohide(main, was_autohide);
+    }
+    // Explorer may only now get round to hiding it, as it was asked a moment before.
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        for h in &t {
+            unsafe {
+                if !IsWindowVisible(*h).as_bool() {
+                    let _ = ShowWindow(*h, SW_SHOWNA);
+                }
+            }
+        }
     }
     if !t.is_empty() {
         let _ = std::fs::remove_file(state_file());

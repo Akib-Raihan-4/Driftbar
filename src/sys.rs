@@ -809,6 +809,18 @@ pub fn user_name() -> String {
 /// briefly sharing that app's input state, which Windows allows.
 pub fn force_foreground(h: HWND) {
     unsafe {
+        share_and_raise(h);
+        if GetForegroundWindow() != h {
+            // Console windows share nothing. But a program that has just sent some input may come
+            // forward, so press a key that means nothing.
+            crate::keys::tap_unused();
+            share_and_raise(h);
+        }
+    }
+}
+
+unsafe fn share_and_raise(h: HWND) {
+    {
         let fg = GetForegroundWindow();
         let theirs = GetWindowThreadProcessId(fg, None);
         let mine = GetCurrentThreadId();
