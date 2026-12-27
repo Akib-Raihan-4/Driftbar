@@ -19,6 +19,16 @@ jobs:
       - run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
       - run: cargo test --locked
 
+  # Signing in and full-screen games.
+  desktop:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+      - run: cargo build --release --locked
+      - run: .\tests\desktop.ps1 -Exe .\target\x86_64-pc-windows-gnu\release\driftbar.exe -SignIn
+        shell: powershell
+
   # A computer that has never seen Driftbar: does it just work?
   clean-pc:
     runs-on: windows-2022
