@@ -2,6 +2,7 @@
 //! time, the clipboard and starting things.
 
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -15,7 +16,9 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Memory::*;
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::*;
+use windows::Win32::System::TaskScheduler::{ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -560,11 +563,15 @@ pub fn fullscreen_in_front(own: &[isize]) -> bool {
             return false;
         }
         let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
-        if style & WS_CAPTION.0 == WS_CAPTION.0 {
-            return false;
-        }
         let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
+        if style & WS_CAPTION.0 == WS_CAPTION.0 {
+            // Some games keep the title bar and push it off the screen. A maximised window is no game.
+            let mut o = POINT::default();
+            if IsZoomed(fg).as_bool() || GetClientRect(fg, &mut r).is_err() || !ClientToScreen(fg, &mut o).as_bool() {
+                return false;
+            }
+            r = RECT { left: o.x, top: o.y, right: o.x + r.right, bottom: o.y + r.bottom };
+        } else if GetWindowRect(fg, &mut r).is_err() {
             return false;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -577,31 +584,112 @@ pub fn fullscreen_in_front(own: &[isize]) -> bool {
     }
 }
 
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const APPROVED_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+const RUN_NAME: PCWSTR = w!("Driftbar");
 
-fn reg(args: &[&str]) -> bool {
-    std::process::Command::new("reg")
-        .args(args)
-        .creation_flags(0x0800_0000) // no console window
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
+/// Whether Driftbar starts with Windows, as far as is known.
+pub static AUTOSTART: AtomicBool = AtomicBool::new(false);
 
-pub fn autostart() -> bool {
-    reg(&["query", RUN_KEY, "/v", "Driftbar"])
-}
-
-pub fn set_autostart(on: bool) {
-    if on {
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-        let quoted = format!("\"{}\"", exe);
-        reg(&["add", RUN_KEY, "/v", "Driftbar", "/t", "REG_SZ", "/d", &quoted, "/f"]);
-    } else {
-        reg(&["delete", RUN_KEY, "/v", "Driftbar", "/f"]);
+/// In the list of programs Windows starts, and not switched off in Task Manager?
+fn run_entry() -> bool {
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None, None, None).is_err() {
+            return false;
+        }
+        let mut b = [0u8; 12];
+        let mut n = b.len() as u32;
+        let known = RegGetValueW(HKEY_CURRENT_USER, APPROVED_KEY, RUN_NAME, RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as *mut _), Some(&mut n)).is_ok();
+        !known || b[0] & 1 == 0
     }
 }
 
+fn set_run_entry(on: bool) {
+    unsafe {
+        if on {
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+            let v: Vec<u16> = format!("\"{}\"", exe).encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ.0, Some(v.as_ptr() as *const _), v.len() as u32 * 2);
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME);
+        }
+    }
+}
+
+/// One for each person who uses the computer.
+fn task_name() -> BSTR {
+    BSTR::from(format!("Driftbar {}", user_name()))
+}
+
+fn tasks() -> Result<ITaskFolder> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // no harm if this thread has done it already
+        let s: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        let none = VARIANT::default();
+        s.Connect(&none, &none, &none, &none)?;
+        s.GetFolder(&BSTR::from("\\"))
+    }
+}
+
+/// The task as Windows keeps it: for this person only, at sign-in, without delay, also on battery.
+fn task_xml(user: &str, exe: &str) -> String {
+    let safe = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let (user, exe) = (safe(user), safe(exe));
+    format!(
+        r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><Description>Starts Driftbar when you sign in. Switch it off in Driftbar's settings.</Description></RegistrationInfo>
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>
+<Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--signin</Arguments></Exec></Actions>
+</Task>"#
+    )
+}
+
+fn add_task() -> Result<()> {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let user = match std::env::var("USERDOMAIN") {
+        Ok(d) if !d.is_empty() => format!("{}\\{}", d, user_name()),
+        _ => user_name(),
+    };
+    let none = VARIANT::default();
+    unsafe {
+        tasks()?.RegisterTask(&task_name(), &BSTR::from(task_xml(&user, &exe)), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none)?;
+    }
+    Ok(())
+}
+
+pub fn autostart() -> bool {
+    let task = unsafe { tasks().and_then(|f| f.GetTask(&task_name())).and_then(|t| t.Enabled()).map(|b| b.as_bool()).unwrap_or(false) };
+    let on = task || run_entry();
+    AUTOSTART.store(on, Ordering::Relaxed);
+    on
+}
+
+/// Programs in the usual list wait until Windows has settled down, often ten seconds or more, with
+/// the taskbar in view all that time. A task at sign-in starts at once. Where that is not allowed,
+/// the list has to do.
+pub fn set_autostart(on: bool) {
+    AUTOSTART.store(on, Ordering::Relaxed);
+    if on {
+        let task = add_task().is_ok();
+        set_run_entry(!task);
+    } else {
+        set_run_entry(false);
+        if let Ok(f) = tasks() {
+            let _ = unsafe { f.DeleteTask(&task_name(), 0) };
+        }
+    }
+}
+
+/// If the program was moved, Windows must start it from where it is now.
+pub fn refresh_autostart() {
+    // A copy that is only being tried out does not take the place of the one you use.
+    let trial = std::env::var_os("DRIFTBAR_TEST").is_some() || std::env::current_exe().map(|p| p.starts_with(std::env::temp_dir())).unwrap_or(false);
+    if autostart() && !trial {
+        set_autostart(true);
+    }
+}
 pub fn data_dir() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     let d = std::path::Path::new(&base).join("Driftbar");

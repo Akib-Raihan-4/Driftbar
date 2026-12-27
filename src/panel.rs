@@ -24,6 +24,9 @@ const SOUND_W: f32 = 330.0;
 const TODO_ROWS: usize = 5;
 const OPEN: f32 = 0.30;
 const CLOSE: f32 = 0.14;
+/// The timer that keeps the panel in front of a game that is going away, and for how long.
+pub const KEEP: usize = 4;
+const HOLD: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -117,6 +120,10 @@ pub struct Panel {
     pub anchor_x: i32,
     pub prev_fg: isize,
     refocus: bool,
+    /// Opened over a game: until then, losing the keyboard is the game going away, not you.
+    hold: Option<Instant>,
+    /// Alt was down as it opened, being part of the shortcut, and has not been let go since.
+    alt: bool,
     /// The height of a panel that changes with what it holds.
     pub fly: Spring,
     pub fly_to: f32,
@@ -176,6 +183,8 @@ impl Panel {
             anchor_x: 0,
             prev_fg: 0,
             refocus: false,
+            hold: None,
+            alt: false,
             fly: Spring::new(0.0),
             fly_to: 0.0,
             bt_sw: Spring::new(0.0),
@@ -223,6 +232,10 @@ fn weekday(y: u16, m: u16, d: u16) -> u32 {
     ((sun0 + 6) % 7) as u32
 }
 
+fn is_down(k: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
+}
+
 fn hovered(mouse: &Option<(f32, f32)>, r: R) -> bool {
     mouse.map(|(x, y)| r.contains(x, y)).unwrap_or(false)
 }
@@ -244,6 +257,7 @@ impl App {
             self.stop_recording();
         }
         let fg = sys::foreground();
+        let over_game = sys::fullscreen_in_front(&self.own_windows());
         let p = &mut self.panel;
         if p.mode == Mode::Hidden && fg != sys::key(p.surf.hwnd) && fg != sys::key(self.bar.surf.hwnd) {
             p.prev_fg = fg;
@@ -299,8 +313,58 @@ impl App {
             let h = self.panel.surf.hwnd;
             let _ = ShowWindow(h, SW_SHOW);
         }
+        if over_game {
+            self.panel.hold = Some(Instant::now() + HOLD);
+            self.panel.alt = is_down(VK_MENU);
+            unsafe {
+                SetTimer(self.bar.surf.hwnd, KEEP, 40, None);
+            }
+        }
         sys::force_foreground(self.panel.surf.hwnd);
         self.kick();
+    }
+
+    /// A mouse button or Alt is down: the window that came forward was chosen.
+    fn chose_another(&mut self) -> bool {
+        self.panel.alt &= is_down(VK_MENU);
+        is_down(VK_LBUTTON) || is_down(VK_RBUTTON) || (is_down(VK_MENU) && !self.panel.alt)
+    }
+
+    pub fn own_windows(&self) -> [isize; 2] {
+        [sys::key(self.bar.surf.hwnd), sys::key(self.panel.surf.hwnd)]
+    }
+
+    /// Many games minimise themselves when another window comes forward, some after changing the
+    /// screen back first, and Windows then hands the keyboard to whatever is next. For a short
+    /// while after opening over a game, take it back, unless you clicked or switched yourself.
+    pub fn keep_panel(&mut self) {
+        let over = match self.panel.hold {
+            Some(t) => Instant::now() >= t,
+            None => true,
+        };
+        self.panel.alt &= is_down(VK_MENU);
+        let shown = self.panel.mode != Mode::Hidden && self.panel.closing.is_none();
+        let away = shown && !self.own_windows().contains(&sys::foreground());
+        if shown && !over {
+            if !away {
+                return;
+            }
+            if !self.chose_another() {
+                unsafe {
+                    let _ = SetWindowPos(self.panel.surf.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                sys::force_foreground(self.panel.surf.hwnd);
+                self.dirty = true;
+                return;
+            }
+        }
+        self.panel.hold = None;
+        unsafe {
+            let _ = KillTimer(self.bar.surf.hwnd, KEEP);
+        }
+        if away {
+            self.begin_close();
+        }
     }
 
     /// Starts the closing fade; the window goes once it has run.
@@ -336,7 +400,7 @@ impl App {
             let ours = GetForegroundWindow() == self.panel.surf.hwnd;
             let _ = ShowWindow(self.panel.surf.hwnd, SW_HIDE);
             let prev = sys::hwnd(self.panel.prev_fg);
-            if self.panel.refocus && ours && self.panel.prev_fg != 0 && IsWindow(prev).as_bool() {
+            if self.panel.refocus && ours && self.panel.prev_fg != 0 && IsWindow(prev).as_bool() && !IsIconic(prev).as_bool() {
                 let _ = SetForegroundWindow(prev);
             }
         }
@@ -528,7 +592,9 @@ impl App {
         let at = |x: i32, y: i32| (x as f32 / s, y as f32 / s);
         match e {
             Ev::Deactivated => {
-                if !self.panel.drag {
+                if self.panel.hold.is_some() && !self.chose_another() {
+                    self.keep_panel();
+                } else if !self.panel.drag {
                     self.begin_close();
                 }
             }
@@ -721,7 +787,7 @@ impl App {
             Mode::Launcher if self.panel.start => (self.bar.center_px() - pw / 2, above_bar),
             Mode::Launcher => (screen.left + ((screen.right - screen.left) - pw) / 2, screen.top + (screen.bottom - screen.top) * 20 / 100),
             Mode::Sound | Mode::Tray | Mode::Net | Mode::Bluetooth | Mode::Notes | Mode::Battery => {
-                let x = (self.panel.anchor_x - pw / 2).clamp(wa.left, wa.right - pw);
+                let x = (self.panel.anchor_x - pw / 2).min(wa.right - pw).max(wa.left); // a game may have left a tiny screen
                 (x, above_bar)
             }
             Mode::Hidden => return,

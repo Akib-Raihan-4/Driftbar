@@ -7,11 +7,12 @@
 //! shut. Win+E, Win+D, Win+Shift+S and every other Win shortcut pass straight
 //! through, untouched.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -22,7 +23,9 @@ pub static ENABLED: AtomicBool = AtomicBool::new(false);
 pub static RECORDING: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static COMBO: AtomicBool = AtomicBool::new(false);
+static LAST: AtomicU32 = AtomicU32::new(0);
 
+const OURS: usize = 0x4452_4946; // marks the keys sent from here
 const MASK: u16 = 0xE8; // a key code Windows leaves unassigned
 
 pub const MOD_ALT_: u32 = 1;
@@ -152,22 +155,34 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 },
+            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: OURS },
         },
     }
+}
+
+/// Is this press of the Windows key a new one, or the key repeating while it is held? The key-up
+/// can get lost (Win+L locks the screen before it comes), so an old press must not count forever.
+fn new_press(was_down: bool, held: bool, since_last: u32) -> bool {
+    !was_down || !held || since_last > 1500
+}
+
+fn held(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
 }
 
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && ENABLED.load(Ordering::Relaxed) {
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
-        let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
+        // The tests press keys through SendInput; only the build for them listens to those.
+        let injected = if cfg!(feature = "demo") { k.dwExtraInfo == OURS } else { k.flags.0 & LLKHF_INJECTED.0 != 0 };
         let msg = w.0 as u32;
         let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
         if !injected {
             if is_win {
                 if down {
-                    if !WIN_DOWN.swap(true, Ordering::Relaxed) {
+                    let since = k.time.wrapping_sub(LAST.swap(k.time, Ordering::Relaxed));
+                    if new_press(WIN_DOWN.swap(true, Ordering::Relaxed), held(VIRTUAL_KEY(k.vkCode as u16)), since) {
                         COMBO.store(false, Ordering::Relaxed);
                     }
                 } else if WIN_DOWN.swap(false, Ordering::Relaxed) && !COMBO.load(Ordering::Relaxed) && !RECORDING.load(Ordering::Relaxed) {
@@ -186,17 +201,42 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 /// Starts listening for the Windows key; `ENABLED` decides whether a tap is taken.
+///
+/// Every key pressed anywhere waits for the hook, and Windows quietly drops a hook that is slow.
+/// So it has a thread of its own that does nothing else, and is put in place afresh now and then.
 pub fn install(notify: HWND) {
     NOTIFY.store(notify.0 as isize, Ordering::Relaxed);
-    unsafe {
+    std::thread::spawn(|| unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let inst = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
-        let _ = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), inst, 0);
-    }
+        let mut now = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), inst, 0);
+        SetTimer(None, 0, 60_000, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.message == WM_TIMER && !held(VK_LWIN) && !held(VK_RWIN) {
+                let next = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), inst, 0);
+                if next.is_ok() {
+                    if let Ok(old) = std::mem::replace(&mut now, next) {
+                        let _ = UnhookWindowsHookEx(old);
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presses() {
+        assert!(new_press(false, false, 99_999));
+        assert!(!new_press(true, true, 33)); // held down, repeating
+        assert!(!new_press(true, true, 1000)); // the longest wait before the first repeat
+        assert!(new_press(true, false, 200)); // its key-up was lost
+        assert!(new_press(true, true, 8000)); // the same, after Win+L
+    }
 
     #[test]
     fn names_and_storage() {

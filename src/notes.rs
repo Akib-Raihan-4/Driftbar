@@ -97,7 +97,18 @@ pub fn start(notify: isize, live: bool) -> Link {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let Ok(l) = UserNotificationListener::Current() else { return };
+        // Early in signing in, Windows may not be ready to answer yet.
+        let mut tries = 0;
+        let l = loop {
+            match UserNotificationListener::Current() {
+                Ok(l) => break l,
+                Err(_) if live && tries < 60 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                Err(_) => return,
+            }
+        };
         loop {
             // If one look fails, what was there stays until the next.
             if let Ok(s) = read(&l) {

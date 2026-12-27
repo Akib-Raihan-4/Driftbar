@@ -803,7 +803,7 @@ impl App {
         let wa = self.gfx.measure(&v.title, Font::Ui, 14.5, 600);
         let wb = self.gfx.measure(&v.sub, Font::Ui, 11.0, 400);
         let extra = if v.kind == PillKind::Media { 64.0 } else { 36.0 };
-        (wa.max(wb) + extra).clamp(118.0, self.bar.fit.pill)
+        (wa.max(wb) + extra).max(118.0).min(self.bar.fit.pill)
     }
 
     /// Moves every animated value one step. Returns (something is moving, only the sound wave is).
@@ -1176,7 +1176,7 @@ impl App {
         {
             let a = bar.label_a.x;
             if a > 0.01 && label_w > 0.0 {
-                let cx = bar.label_x.x.clamp(label_w / 2.0 + 4.0, w - label_w / 2.0 - 4.0);
+                let cx = bar.label_x.x.min(w - label_w / 2.0 - 4.0).max(label_w / 2.0 + 4.0);
                 let lr = R::new(cx - label_w / 2.0, TOP - 40.0 + (1.0 - a) * 8.0 + apps_dy, label_w, 28.0);
                 bar.surf.shadow(lr, 14.0, a * 0.8);
                 bar.surf.fill_round(lr, 14.0, rgb(0x24252D, 0.97 * a));

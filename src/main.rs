@@ -303,21 +303,12 @@ impl App {
                 let say = if app.hotkey.is_empty() { "Welcome to Driftbar".to_string() } else { format!("{} searches everything", app.hotkey) };
                 app.note = Some((say, Instant::now() + Duration::from_secs(8)));
             }
-            // If the program was moved, Windows must start it from where it is now.
-            std::thread::spawn(|| {
-                if sys::autostart() {
-                    sys::set_autostart(true);
-                }
-            });
-            taskbar::spawn_guard();
+            std::thread::spawn(sys::refresh_autostart);
             if app.hide_taskbar {
                 app.apply_taskbar();
             }
         }
-        app.start_index();
         app.refresh_apps();
-        app.update_stats();
-        app.update_volume();
         app.draw_bar();
         if live {
             unsafe {
@@ -325,6 +316,10 @@ impl App {
             }
             app.kick();
         }
+        // The rest can wait until the bar is there; at sign-in some of it is slow to answer.
+        app.start_index();
+        app.update_stats();
+        app.update_volume();
         Ok(app)
     }
 
@@ -516,6 +511,7 @@ impl App {
             Ev::Timer(TICK) => self.tick(),
             Ev::Timer(ANIM) => self.frame(),
             Ev::Timer(follow::FOLLOW) => self.follow_step(),
+            Ev::Timer(panel::KEEP) => self.keep_panel(),
             Ev::Timer(_) => {}
             Ev::Changed => self.changed = true,
             Ev::Hotkey => self.open_launcher(false),
@@ -567,6 +563,7 @@ impl App {
     fn settle(&mut self) {
         if self.changed {
             self.changed = false;
+            self.check_fullscreen();
             self.refresh_apps();
             if self.hide_taskbar {
                 taskbar::ensure_hidden();
@@ -603,7 +600,23 @@ impl App {
         }
     }
 
+    /// The bar makes way for games and full-screen videos, and comes back after them.
+    fn check_fullscreen(&mut self) {
+        let full = sys::fullscreen_in_front(&self.own_windows());
+        if full != self.bar.hidden {
+            self.bar.hidden = full;
+            unsafe {
+                let _ = ShowWindow(self.bar.surf.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+            self.dirty = true;
+        }
+    }
+
     fn frame(&mut self) {
+        if self.bar.hidden && !self.panel.visible() {
+            self.set_frame_rate(0); // nobody sees it; leave the computer to the game
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.05);
         self.last_frame = now;
@@ -628,20 +641,19 @@ impl App {
                 sys::beep();
             }
         }
+        if self.ticks % 600 == 0 {
+            std::thread::spawn(sys::autostart); // it can be switched off in Task Manager, too
+        }
+        self.check_fullscreen();
+        if self.bar.hidden && !self.panel.visible() {
+            return;
+        }
         if self.ticks % 2 == 0 {
             self.update_stats();
         }
         self.update_volume();
         if self.ticks % 3 == 0 {
             self.changed = true; // catch title changes and anything the hooks missed
-        }
-        let own = [sys::key(self.bar.surf.hwnd), sys::key(self.panel.surf.hwnd)];
-        let full = sys::fullscreen_in_front(&own);
-        if full != self.bar.hidden {
-            self.bar.hidden = full;
-            unsafe {
-                let _ = ShowWindow(self.bar.surf.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
-            }
         }
         if self.ticks % 5 == 0 && !self.bar.hidden {
             unsafe {
@@ -737,7 +749,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_ENDSESSION => {
             // Signing out or shutting down: put the taskbar back now, there may be no later.
             if w.0 != 0 {
-                taskbar::restore(false);
+                taskbar::session_ends();
             }
         }
         _ => {
@@ -790,9 +802,12 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
     DefWindowProcW(h, m, w, l)
 }
 
-unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, _h: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, h: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     if event >= EVENT_OBJECT_DESTROY && (id_object != OBJID_WINDOW.0 || id_child != 0) {
         return;
+    }
+    if event == EVENT_OBJECT_SHOW && taskbar::AWAY.load(Ordering::Relaxed) && matches!(sys::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        taskbar::hide_if_shown(h); // at once, before anything else
     }
     push(Ev::Changed);
 }
@@ -828,6 +843,12 @@ fn main() {
             }
             return;
         }
+        if args.iter().any(|a| a == "--signin") {
+            // Started by the task at sign-in. Start again outside it, so that apps opened from
+            // Driftbar do not belong to the task.
+            taskbar::spawn(&[]);
+            return;
+        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         #[cfg(feature = "demo")]
         if let Some(dir) = arg("--demo") {
@@ -857,6 +878,10 @@ fn main() {
             return;
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        taskbar::spawn_guard();
+        if settings::Settings::load().hide_taskbar {
+            taskbar::hide_from_the_start();
+        }
 
         let mut app = match App::new(true) {
             Ok(a) => a,

@@ -482,13 +482,16 @@ pub fn start(notify: isize, live: bool) -> Watch {
     let slot = now.clone();
     let run = move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let manager: Option<INetworkListManager> = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok();
+        let mut manager: Option<INetworkListManager> = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok();
         let mut ex = None;
         let mut last = Status::default();
         let mut turn = 0u32;
         let mut traffic = None;
         loop {
             let mut s = last.clone();
+            if manager.is_none() && turn % 6 == 5 {
+                manager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok(); // not ready early in signing in
+            }
             if turn % 3 == 0 {
                 s.net = network(&manager);
                 s.battery = battery();

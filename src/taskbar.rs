@@ -6,9 +6,14 @@
 //!   "End process tree" does not reach it, waits for Driftbar to end and puts
 //!   the taskbar back if Driftbar did not.
 //! - `driftbar --restore` does it by hand.
+//! - When you sign out with Driftbar set to start with Windows, the taskbar stays on auto-hide.
+//!   So at the next sign-in it does not show before Driftbar does, and if Driftbar is gone by
+//!   then, it still comes up when the pointer touches the edge of the screen.
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -17,6 +22,12 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::sys;
+
+/// Whether the taskbar is meant to be hidden right now.
+pub static AWAY: AtomicBool = AtomicBool::new(false);
+
+/// One at a time: whoever hides the taskbar second must not note down what the first has set.
+static TURN: Mutex<()> = Mutex::new(());
 
 pub fn state_file() -> PathBuf {
     sys::data_dir().join("taskbar.txt")
@@ -60,6 +71,8 @@ fn set_autohide(tray: HWND, on: bool) {
 }
 
 pub fn hide() {
+    AWAY.store(true, Ordering::Relaxed);
+    let _turn = TURN.lock();
     let t = trays();
     let Some(&main) = t.first() else { return };
     if !state_file().exists() {
@@ -86,8 +99,44 @@ pub fn ensure_hidden() {
     }
 }
 
+/// Windows shows its taskbar in the middle of signing in, whenever it gets to it. For the first
+/// while, this takes it away again within a frame or so, however busy the rest of Driftbar is.
+pub fn hide_from_the_start() {
+    AWAY.store(true, Ordering::Relaxed);
+    std::thread::spawn(|| {
+        let since = std::time::Instant::now();
+        trays().into_iter().for_each(hide_if_shown);
+        while since.elapsed().as_secs() < 40 {
+            if AWAY.load(Ordering::Relaxed) {
+                for h in trays() {
+                    hide_if_shown(h);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    });
+}
+
+/// Does not wait for Explorer, which may still be starting.
+pub fn hide_if_shown(h: HWND) {
+    unsafe {
+        if IsWindowVisible(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_HIDE);
+        }
+    }
+}
+
+/// Windows is signing out or shutting down.
+pub fn session_ends() {
+    if !(AWAY.load(Ordering::Relaxed) && sys::AUTOSTART.load(Ordering::Relaxed)) {
+        restore(false);
+    }
+}
+
 /// Puts the taskbar back as it was. Does nothing unless taskbar.txt exists, or `force`.
 pub fn restore(force: bool) {
+    AWAY.store(false, Ordering::Relaxed);
+    let _turn = TURN.lock();
     let saved = std::fs::read_to_string(state_file()).ok();
     if saved.is_none() && !force {
         return;
@@ -137,7 +186,7 @@ pub fn appbar_remove(h: HWND) {
 const DETACHED: u32 = 0x0000_0008 | 0x0000_0200; // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 const BREAKAWAY: u32 = 0x0100_0000; // CREATE_BREAKAWAY_FROM_JOB
 
-fn spawn(args: &[String]) {
+pub fn spawn(args: &[String]) {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut c = std::process::Command::new(&exe);
     c.args(args);
@@ -166,6 +215,9 @@ pub fn guard(pid: u32) {
         WaitForSingleObject(p, INFINITE);
         let _ = GetExitCodeProcess(p, &mut code);
         let _ = CloseHandle(p);
+        if GetSystemMetrics(SM_SHUTTINGDOWN) != 0 {
+            return; // left as it is on purpose, see session_ends
+        }
     }
     if !state_file().exists() {
         return; // ended properly
