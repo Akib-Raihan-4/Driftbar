@@ -1,6 +1,6 @@
 [package]
 name = "driftbar"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A floating taskbar, Start menu and instant search for Windows 10"
 license = "MIT"
@@ -47,7 +47,9 @@ features = [
     "Win32_NetworkManagement_WiFi",
     "Win32_Security",
     "Win32_Storage_Packaging_Appx",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_TaskScheduler",
     "Win32_System_Diagnostics_Debug",
     "Win32_Storage_FileSystem",
     "Win32_Storage_IndexServer",

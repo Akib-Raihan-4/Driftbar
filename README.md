@@ -30,8 +30,8 @@ sits at about 70 MB of memory and next to no CPU when nothing moves.
 2. Open it. It is not signed yet, so Windows may say "Windows protected your PC": choose **More info → Run anyway**.
 3. Press **Alt+Space** and type.
 
-To start it with Windows, right-click the bar → **Start with Windows**. To stop
-it, right-click the bar → **Exit Driftbar**, and your old taskbar is back.
+To start it with Windows, right-click the bar → **Start with Windows**. It
+starts as you sign in, without the wait Windows gives most startup apps. To stop it, right-click the bar → **Exit Driftbar**, and your old taskbar is back.
 
 ## What it does
 
@@ -52,7 +52,7 @@ it, right-click the bar → **Exit Driftbar**, and your old taskbar is back.
 
 <img src="assets/start.png" width="720" alt="Start with all apps and power buttons">
 
-Tap the **Windows key**. Win+E, Win+D, Win+Shift+S and the other shortcuts keep
+Tap the **Windows key**, in a full-screen game too. Win+E, Win+D, Win+Shift+S and the other shortcuts keep
 working as usual.
 
 ### Panels instead of old flyouts
@@ -76,7 +76,9 @@ Click it for a calendar, a focus timer and a to-do list.
 
 **Your taskbar always comes back.** Driftbar hides the Windows taskbar and
 changes nothing else about it. A small guard process puts it back if Driftbar
-quits, crashes or is killed. By hand: `driftbar.exe --restore`.
+quits, crashes or is killed. By hand: `driftbar.exe --restore`. If Driftbar starts
+with Windows, the taskbar stays on auto-hide while you are signed out, so it does
+not flash up at the next sign-in; exiting Driftbar sets it back as it was.
 
 **Everything stays on your PC.** Driftbar sends nothing anywhere. It opens your
 browser when you choose a web result, and that is all. The text it reads from
@@ -160,6 +162,7 @@ rustup toolchain install stable-x86_64-pc-windows-gnu
 cargo +stable-x86_64-pc-windows-gnu build --release
 cargo +stable-x86_64-pc-windows-gnu test
 .\tests\clean-pc.ps1 -Exe .\target\release\driftbar.exe   # a new user's first run
+.\tests\desktop.ps1 -Exe .\target\release\driftbar.exe    # full-screen games
 ```
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has a map of the code.

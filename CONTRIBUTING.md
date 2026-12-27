@@ -15,6 +15,7 @@ cargo build --release
 cargo test
 .\target\release\driftbar.exe --quit          # Windows won't replace a running exe
 .\tests\clean-pc.ps1 -Exe .\target\release\driftbar.exe
+.\tests\desktop.ps1 -Exe .\target\release\driftbar.exe    # full-screen games; add -Keys with a --features demo build
 .\target\release\driftbar.exe --render out    # paints every panel into BMP files
 ```
 
